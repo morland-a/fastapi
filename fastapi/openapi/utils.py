@@ -356,8 +356,42 @@ def get_openapi_path(
                 "description"
             ] = route.response_description
             if is_body_allowed_for_status_code(route.status_code):
+                # Check for SSE streaming (generator endpoints with EventSourceResponse)
+                if route.is_sse_stream:
+                    sse_properties: dict[str, Any] = {}
+                    if route.stream_item_field:
+                        item_schema = get_schema_from_model_field(
+                            field=route.stream_item_field,
+                            model_name_map=model_name_map,
+                            field_mapping=field_mapping,
+                            separate_input_output_schemas=separate_input_output_schemas,
+                        )
+                        sse_properties["data"] = {
+                            "type": "string",
+                            "contentMediaType": "application/json",
+                            "contentSchema": item_schema,
+                        }
+                    else:
+                        sse_properties["data"] = {"type": "string"}
+                    sse_properties["event"] = {"type": "string"}
+                    sse_properties["id"] = {"type": "string"}
+                    sse_properties["retry"] = {
+                        "type": "integer",
+                        "minimum": 0,
+                    }
+                    sse_item_schema: dict[str, Any] = {
+                        "type": "object",
+                        "properties": sse_properties,
+                    }
+                    if route.stream_item_field:
+                        sse_item_schema["required"] = ["data"]
+                    operation.setdefault("responses", {}).setdefault(
+                        status_code, {}
+                    ).setdefault("content", {})["text/event-stream"] = {
+                        "itemSchema": sse_item_schema
+                    }
                 # Check for JSONL streaming (generator endpoints)
-                if route.is_json_stream:
+                elif route.is_json_stream:
                     jsonl_content: dict[str, Any] = {}
                     if route.stream_item_field:
                         item_schema = get_schema_from_model_field(

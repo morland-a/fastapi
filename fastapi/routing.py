@@ -81,6 +81,47 @@ from starlette.types import AppType, ASGIApp, Lifespan, Receive, Scope, Send
 from starlette.websockets import WebSocket
 from typing_extensions import deprecated
 
+from fastapi.sse import ServerSentEvent
+
+_PING_INTERVAL: float = 15
+_PING_EVENT = b": ping\n\n"
+_sentinel = object()
+
+
+def _is_sse_response_class(response_class: Any) -> bool:
+    return not isinstance(response_class, DefaultPlaceholder) and getattr(
+        response_class, "media_type", None
+    ) == "text/event-stream"
+
+
+def _encode_sse_data(item: Any) -> str:
+    """JSON-encode a data item for SSE."""
+    encodable = jsonable_encoder(item)
+    return json.dumps(encodable)
+
+
+def _encode_server_sent_event(event: ServerSentEvent) -> bytes:
+    """Format a ServerSentEvent into SSE wire format."""
+    parts: list[str] = []
+    if event.comment is not None:
+        for line in event.comment.split("\n"):
+            parts.append(f": {line}\n")
+    if event.event is not None:
+        parts.append(f"event: {event.event}\n")
+    if event.data is not None:
+        data_str = _encode_sse_data(event.data)
+        for line in data_str.split("\n"):
+            parts.append(f"data: {line}\n")
+    elif event.raw_data is not None:
+        for line in event.raw_data.split("\n"):
+            parts.append(f"data: {line}\n")
+    if event.id is not None:
+        parts.append(f"id: {event.id}\n")
+    if event.retry is not None:
+        parts.append(f"retry: {event.retry}\n")
+    parts.append("\n")
+    return "".join(parts).encode("utf-8")
+
 
 # Copy of starlette.routing.request_response modified to include the
 # dependencies' AsyncExitStack
@@ -353,6 +394,7 @@ def get_request_handler(
     strict_content_type: bool | DefaultPlaceholder = Default(True),
     stream_item_field: ModelField | None = None,
     is_json_stream: bool = False,
+    is_sse_stream: bool = False,
 ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
     assert dependant.call is not None, "dependant.call must be a function"
     is_coroutine = dependant.is_coroutine_callable
@@ -452,7 +494,129 @@ def get_request_handler(
         errors = solved_result.errors
         assert dependant.call  # For types
         if not errors:
-            if is_json_stream:
+            if is_sse_stream:
+                # SSE endpoint: format items as Server-Sent Events
+                gen = dependant.call(**solved_result.values)
+
+                def _format_sse_item(item: Any) -> bytes:
+                    if isinstance(item, ServerSentEvent):
+                        return _encode_server_sent_event(item)
+                    if stream_item_field:
+                        value, errs = stream_item_field.validate(
+                            item, {}, loc=("response",)
+                        )
+                        if errs:
+                            ctx = endpoint_ctx or EndpointContext()
+                            raise ResponseValidationError(
+                                errors=errs,
+                                body=item,
+                                endpoint_ctx=ctx,
+                            )
+                        json_bytes = stream_item_field.serialize_json(
+                            value,
+                            include=response_model_include,
+                            exclude=response_model_exclude,
+                            by_alias=response_model_by_alias,
+                            exclude_unset=response_model_exclude_unset,
+                            exclude_defaults=response_model_exclude_defaults,
+                            exclude_none=response_model_exclude_none,
+                        )
+                        data_str = json_bytes.decode("utf-8")
+                    else:
+                        data_str = _encode_sse_data(item)
+                    return f"data: {data_str}\n\n".encode("utf-8")
+
+                if dependant.is_async_gen_callable:
+
+                    async def _sse_stream_async() -> AsyncIterator[bytes]:
+                        send_stream, receive_stream = (
+                            anyio.create_memory_object_stream[bytes](
+                                max_buffer_size=0
+                            )
+                        )
+
+                        async def _producer() -> None:
+                            try:
+                                async for item in gen:
+                                    await send_stream.send(
+                                        _format_sse_item(item)
+                                    )
+                            finally:
+                                await send_stream.aclose()
+
+                        async with anyio.create_task_group() as tg:
+                            tg.start_soon(_producer)
+                            try:
+                                while True:
+                                    try:
+                                        with anyio.fail_after(
+                                            _PING_INTERVAL
+                                        ):
+                                            chunk = (
+                                                await receive_stream.receive()
+                                            )
+                                        yield chunk
+                                    except TimeoutError:
+                                        yield _PING_EVENT
+                                    except anyio.EndOfStream:
+                                        break
+                            finally:
+                                await receive_stream.aclose()
+                                tg.cancel_scope.cancel()
+
+                    sse_content: AsyncIterator[bytes] = _sse_stream_async()
+                else:
+
+                    async def _sse_stream_sync() -> AsyncIterator[bytes]:
+                        send_stream, receive_stream = (
+                            anyio.create_memory_object_stream[bytes](
+                                max_buffer_size=0
+                            )
+                        )
+
+                        async def _producer() -> None:
+                            try:
+                                it = iter(gen)
+                                while True:
+                                    item = await run_in_threadpool(
+                                        next, it, _sentinel
+                                    )
+                                    if item is _sentinel:
+                                        break
+                                    await send_stream.send(
+                                        _format_sse_item(item)
+                                    )
+                            finally:
+                                await send_stream.aclose()
+
+                        async with anyio.create_task_group() as tg:
+                            tg.start_soon(_producer)
+                            try:
+                                while True:
+                                    try:
+                                        with anyio.fail_after(
+                                            _PING_INTERVAL
+                                        ):
+                                            chunk = (
+                                                await receive_stream.receive()
+                                            )
+                                        yield chunk
+                                    except TimeoutError:
+                                        yield _PING_EVENT
+                                    except anyio.EndOfStream:
+                                        break
+                            finally:
+                                await receive_stream.aclose()
+                                tg.cancel_scope.cancel()
+
+                    sse_content = _sse_stream_sync()
+
+                response = actual_response_class(
+                    content=sse_content,
+                    background=solved_result.background_tasks,
+                )
+                response.headers.raw.extend(solved_result.response.headers.raw)
+            elif is_json_stream:
                 # Generator endpoint: stream as JSONL
                 gen = dependant.call(**solved_result.values)
 
@@ -709,9 +873,11 @@ class APIRoute(routing.Route):
             else:
                 stream_item = get_stream_item_type(return_annotation)
                 if stream_item is not None:
-                    # Only extract item type for JSONL streaming when no
-                    # explicit response_class (e.g. StreamingResponse) was set
-                    if isinstance(response_class, DefaultPlaceholder):
+                    # Extract item type for JSONL streaming (default response_class)
+                    # or SSE streaming (EventSourceResponse)
+                    if isinstance(
+                        response_class, DefaultPlaceholder
+                    ) or _is_sse_response_class(response_class):
                         self.stream_item_type = stream_item
                     response_model = None
                 else:
@@ -819,6 +985,10 @@ class APIRoute(routing.Route):
         self.is_json_stream = isinstance(response_class, DefaultPlaceholder) and (
             self.dependant.is_async_gen_callable or self.dependant.is_gen_callable
         )
+        # Detect SSE generator endpoints
+        self.is_sse_stream = _is_sse_response_class(response_class) and (
+            self.dependant.is_async_gen_callable or self.dependant.is_gen_callable
+        )
         self.app = request_response(self.get_route_handler())
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -839,6 +1009,7 @@ class APIRoute(routing.Route):
             strict_content_type=self.strict_content_type,
             stream_item_field=self.stream_item_field,
             is_json_stream=self.is_json_stream,
+            is_sse_stream=self.is_sse_stream,
         )
 
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
