@@ -372,6 +372,48 @@ def get_openapi_path(
                     operation.setdefault("responses", {}).setdefault(
                         status_code, {}
                     ).setdefault("content", {})["application/jsonl"] = jsonl_content
+                elif getattr(route, "is_sse_stream", False):
+                    # SSE streaming: generate text/event-stream itemSchema
+                    sse_event_props: dict[str, Any] = {
+                        "event": {"type": "string"},
+                        "id": {"type": "string"},
+                        "retry": {"type": "integer", "minimum": 0},
+                    }
+                    if route.stream_item_field:
+                        data_schema = get_schema_from_model_field(
+                            field=route.stream_item_field,
+                            model_name_map=model_name_map,
+                            field_mapping=field_mapping,
+                            separate_input_output_schemas=separate_input_output_schemas,
+                        )
+                        # data field carries JSON-encoded item
+                        sse_event_props["data"] = {
+                            "type": "string",
+                            "contentMediaType": "application/json",
+                            "contentSchema": data_schema,
+                        }
+                        item_schema_obj: dict[str, Any] = {
+                            "type": "object",
+                            "properties": sse_event_props,
+                            "required": ["data"],
+                        }
+                    else:
+                        # No type annotation - generic data field
+                        sse_event_props["data"] = {"type": "string"}
+                        item_schema_obj = {
+                            "type": "object",
+                            "properties": sse_event_props,
+                        }
+                    # Reorder: data first
+                    ordered_props: dict[str, Any] = {}
+                    if "data" in sse_event_props:
+                        ordered_props["data"] = sse_event_props.pop("data")
+                    ordered_props.update(sse_event_props)
+                    item_schema_obj["properties"] = ordered_props
+                    sse_content: dict[str, Any] = {"itemSchema": item_schema_obj}
+                    operation.setdefault("responses", {}).setdefault(
+                        status_code, {}
+                    ).setdefault("content", {})["text/event-stream"] = sse_content
                 elif route_response_media_type:
                     response_schema = {"type": "string"}
                     if lenient_issubclass(current_response_class, JSONResponse):
