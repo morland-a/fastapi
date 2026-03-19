@@ -3,6 +3,7 @@ import email.message
 import functools
 import inspect
 import json
+import time
 import types
 from collections.abc import (
     AsyncIterator,
@@ -56,6 +57,7 @@ from fastapi.exceptions import (
     ResponseValidationError,
     WebSocketRequestValidationError,
 )
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.types import DecoratedCallable, IncEx
 from fastapi.utils import (
     create_model_field,
@@ -80,6 +82,12 @@ from starlette.routing import Mount as Mount  # noqa
 from starlette.types import AppType, ASGIApp, Lifespan, Receive, Scope, Send
 from starlette.websockets import WebSocket
 from typing_extensions import deprecated
+
+# Interval in seconds between SSE keepalive ping comments.
+# Can be monkeypatched in tests to speed up keepalive tests.
+_PING_INTERVAL: float = 15.0
+
+_PING_BYTES = b": ping\n\n"
 
 
 # Copy of starlette.routing.request_response modified to include the
@@ -353,6 +361,7 @@ def get_request_handler(
     strict_content_type: bool | DefaultPlaceholder = Default(True),
     stream_item_field: ModelField | None = None,
     is_json_stream: bool = False,
+    is_sse_stream: bool = False,
 ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
     assert dependant.call is not None, "dependant.call must be a function"
     is_coroutine = dependant.is_coroutine_callable
@@ -506,6 +515,82 @@ def get_request_handler(
                     stream_content,
                     media_type="application/jsonl",
                     background=solved_result.background_tasks,
+                )
+                response.headers.raw.extend(solved_result.response.headers.raw)
+            elif is_sse_stream:
+                # Generator endpoint: stream as Server-Sent Events
+                gen = dependant.call(**solved_result.values)
+
+                def _item_to_sse_bytes(item: Any) -> bytes:
+                    if isinstance(item, ServerSentEvent):
+                        return item.encode()
+                    if isinstance(item, dict):
+                        return ServerSentEvent(data=item).encode()
+                    # Pydantic model or other object with JSON serialisation
+                    if stream_item_field:
+                        value, _errors = stream_item_field.validate(
+                            item, {}, loc=("response",)
+                        )
+                        if _errors:
+                            ctx = endpoint_ctx or EndpointContext()
+                            raise ResponseValidationError(
+                                errors=_errors,
+                                body=item,
+                                endpoint_ctx=ctx,
+                            )
+                        raw_json = stream_item_field.serialize_json(
+                            value,
+                            include=response_model_include,
+                            exclude=response_model_exclude,
+                            by_alias=response_model_by_alias,
+                            exclude_unset=response_model_exclude_unset,
+                            exclude_defaults=response_model_exclude_defaults,
+                            exclude_none=response_model_exclude_none,
+                        )
+                        # raw_json is bytes; decode to embed in SSE
+                        data_str = raw_json.decode("utf-8")
+                        return f"data: {data_str}\n\n".encode("utf-8")
+                    else:
+                        data = jsonable_encoder(item)
+                        data_str = json.dumps(data, ensure_ascii=False)
+                        return f"data: {data_str}\n\n".encode("utf-8")
+
+                if dependant.is_async_gen_callable:
+
+                    async def _async_stream_sse() -> AsyncIterator[bytes]:
+                        last_ping = time.monotonic()
+                        async for item in gen:
+                            # Emit a keepalive ping if enough time has passed
+                            now = time.monotonic()
+                            if now - last_ping >= _PING_INTERVAL:
+                                yield _PING_BYTES
+                                last_ping = now
+                            yield _item_to_sse_bytes(item)
+                            last_ping = time.monotonic()
+                            await anyio.sleep(0)
+
+                    sse_content: AsyncIterator[bytes] | Iterator[bytes] = (
+                        _async_stream_sse()
+                    )
+                else:
+
+                    def _sync_stream_sse() -> Iterator[bytes]:
+                        last_ping = time.monotonic()
+                        for item in gen:
+                            now = time.monotonic()
+                            if now - last_ping >= _PING_INTERVAL:
+                                yield _PING_BYTES
+                                last_ping = now
+                            yield _item_to_sse_bytes(item)
+                            last_ping = time.monotonic()
+
+                    sse_content = _sync_stream_sse()
+
+                response_args = _build_response_args(
+                    status_code=status_code, solved_result=solved_result
+                )
+                response = EventSourceResponse(
+                    content=sse_content, **response_args
                 )
                 response.headers.raw.extend(solved_result.response.headers.raw)
             elif dependant.is_async_gen_callable or dependant.is_gen_callable:
@@ -819,6 +904,32 @@ class APIRoute(routing.Route):
         self.is_json_stream = isinstance(response_class, DefaultPlaceholder) and (
             self.dependant.is_async_gen_callable or self.dependant.is_gen_callable
         )
+        # Detect generator endpoints that should stream as Server-Sent Events
+        # (when response_class=EventSourceResponse is explicitly set)
+        _actual_response_class = (
+            response_class.value
+            if isinstance(response_class, DefaultPlaceholder)
+            else response_class
+        )
+        self.is_sse_stream = (
+            not self.is_json_stream
+            and lenient_issubclass(_actual_response_class, EventSourceResponse)
+            and (
+                self.dependant.is_async_gen_callable
+                or self.dependant.is_gen_callable
+            )
+        )
+        # For SSE streams, also capture the stream item type for OpenAPI schema
+        if self.is_sse_stream and self.stream_item_field is None:
+            return_annotation = get_typed_return_annotation(endpoint)
+            stream_item = get_stream_item_type(return_annotation)
+            if stream_item is not None:
+                stream_item_name = "StreamItem_" + self.unique_id
+                self.stream_item_field = create_model_field(
+                    name=stream_item_name,
+                    type_=stream_item,
+                    mode="serialization",
+                )
         self.app = request_response(self.get_route_handler())
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -839,6 +950,7 @@ class APIRoute(routing.Route):
             strict_content_type=self.strict_content_type,
             stream_item_field=self.stream_item_field,
             is_json_stream=self.is_json_stream,
+            is_sse_stream=self.is_sse_stream,
         )
 
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
