@@ -198,7 +198,22 @@ def get_flat_params(dependant: Dependant) -> list[ModelField]:
 
 
 def _get_signature(call: Callable[..., Any]) -> inspect.Signature:
-    if sys.version_info >= (3, 10):
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        try:
+            signature = inspect.signature(
+                call,
+                annotation_format=annotationlib.Format.FORWARDREF,
+            )
+        except NameError:
+            # Handle type annotations with if TYPE_CHECKING, not used by FastAPI
+            # e.g. dependency return types
+            signature = inspect.signature(
+                call,
+                annotation_format=annotationlib.Format.STRING,
+            )
+    elif sys.version_info >= (3, 10):
         try:
             signature = inspect.signature(call, eval_str=True)
         except NameError:
